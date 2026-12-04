@@ -9977,64 +9977,87 @@ function buildDlrReportingPeriodRangeLabel(monthIdx, year, reportDateIso = "") {
   return `${FULL_MONTHS[safeMonth]} ${startDate.getDate()} – ${FULL_MONTHS[sameMonthEnd.getMonth()]} ${sameMonthEnd.getDate()}, ${sameMonthEnd.getFullYear()}`;
 }
 
+function getDlrApplicationMonthMetrics(entry = {}, periodKey = "") {
+  const fields = { applications: "applications", approvals: "applicationsApproved", denials: "denied", cancelled: "cancelled", pendingDecision: "pendingDecision" };
+  return Object.fromEntries(Object.entries(fields).map(([key, storedKey]) => {
+    const value = normalizeOptionalNumber(entry[storedKey]);
+    const source = entry.metricProvenance?.[storedKey];
+    const sourceMatches = source?.source && source?.period && (!periodKey || source.period === periodKey);
+    // Monthly defaults are zero. Only explicit source evidence establishes zero;
+    // mismatched dated evidence cannot be reused for another reporting period.
+    const available = value !== null && Number.isInteger(value) && value >= 0
+      && (!source?.period || !periodKey || source.period === periodKey)
+      && (value > 0 || sourceMatches)
+      && (key !== "pendingDecision" || sourceMatches || entry.applicationPendingSource === "completed-application-evidence");
+    return [key, available ? value : null];
+  }));
+}
+
+function sumDlrApplicationMetrics(months = []) {
+  return Object.fromEntries(["applications", "approvals", "denials", "cancelled", "pendingDecision"].map(key => {
+    const values = months.map(month => normalizeOptionalNumber(month[key]));
+    return [key, values.length && values.every(value => value !== null && value >= 0)
+      ? values.reduce((total, value) => total + value, 0) : null];
+  }));
+}
+
 function buildDlrApplicationWindowMetricsFromMonths(monthEntries = [], summaryOverrides = null) {
-  const totals = {
-    applications: 0,
-    approvals: 0,
-    denials: 0,
-    cancelled: 0,
-    pendingDecision: 0
-  };
-  (Array.isArray(monthEntries) ? monthEntries : []).forEach(entry => {
-    const metrics = getApplicationDecisionMetrics(entry);
-    totals.applications += Math.max(0, Number(metrics.applications) || 0);
-    totals.approvals += Math.max(0, Number(metrics.approvals) || 0);
-    totals.denials += Math.max(0, Number(metrics.denials) || 0);
-    totals.cancelled += Math.max(0, Number(metrics.cancelled) || 0);
-    totals.pendingDecision += Math.max(0, Number(metrics.pendingDecision) || 0);
-  });
+  const totals = sumDlrApplicationMetrics((Array.isArray(monthEntries) ? monthEntries : []).map(entry => getDlrApplicationMonthMetrics(entry)));
   if (summaryOverrides && typeof summaryOverrides === "object") {
     Object.keys(totals).forEach(key => { totals[key] = normalizeOptionalNumber(summaryOverrides[key]); });
   }
   return totals;
 }
 
-function buildDlrApplicationWindows(record, monthIdx, year, currentWindowMetrics = null) {
-  const monthEntries = getRecordMonthlyDataForYear(record, year);
-  const previousMonthIdx = monthIdx > 0 ? monthIdx - 1 : 11;
-  const previousYear = monthIdx > 0 ? year : year - 1;
-  const previousMonthEntry = previousYear === year
-    ? (monthEntries[previousMonthIdx] || {})
-    : getRawRecordMonthEntryForPeriod(record, previousMonthIdx, previousYear);
-  const lastNinetyEntries = [];
-  for (let offset = 0; offset < 3; offset += 1) {
-    const targetMonth = monthIdx - offset;
-    if (targetMonth >= 0) lastNinetyEntries.unshift(monthEntries[targetMonth] || {});
+function getDlrApplicationHistoryMetrics(record, monthIdx, year, cache = null) {
+  const periodKey = buildPeriodKey(monthIdx, year);
+  if (cache?.has(periodKey)) return cache.get(periodKey);
+  const liveYear = Number(record?.reportYear) || new Date().getFullYear();
+  const entry = record?.monthlyHistoryByPeriod?.[periodKey]
+    || (Number(year) === liveYear ? record?.monthlyData?.[monthIdx] : null) || {};
+  const metrics = getDlrApplicationMonthMetrics(entry, periodKey);
+  if (typeof window.atlasPropertyMetrics === "function" && record?.propertyName) {
+    const range = {start: `${periodKey}-01`, end: `${periodKey}-${String(new Date(year, monthIdx + 1, 0).getDate()).padStart(2, "0")}`};
+    const cells = window.atlasPropertyMetrics({name: record.propertyName, record}, range);
+    for (const [key, field] of Object.entries({applications: "applications", approvals: "approvals", denials: "denied_applications"})) {
+      if (cells[field]) metrics[key] = normalizeOptionalNumber(cells[field].value);
+    }
   }
+  cache?.set(periodKey, metrics);
+  return metrics;
+}
+
+function buildDlrApplicationWindows(record, monthIdx, year, currentWindowMetrics = null, historyCache = new Map()) {
+  const current = currentWindowMetrics
+    ? buildDlrApplicationWindowMetricsFromMonths([], currentWindowMetrics)
+    : getDlrApplicationHistoryMetrics(record, monthIdx, year, historyCache);
+  const read = (month, targetYear) => month === monthIdx && targetYear === Number(year)
+    ? current : getDlrApplicationHistoryMetrics(record, month, targetYear, historyCache);
+  const previous = new Date(year, monthIdx - 1, 1);
+  const lastThreeMonths = Array.from({length: 3}, (_, index) => {
+    const date = new Date(year, monthIdx - 2 + index, 1);
+    return read(date.getMonth(), date.getFullYear());
+  });
   return {
-    mtd: buildDlrApplicationWindowMetricsFromMonths([monthEntries[monthIdx] || {}], currentWindowMetrics),
-    previous_month: buildDlrApplicationWindowMetricsFromMonths([previousMonthEntry || {}]),
-    last_90_days: buildDlrApplicationWindowMetricsFromMonths(lastNinetyEntries),
-    ytd: buildDlrApplicationWindowMetricsFromMonths(monthEntries.slice(0, monthIdx + 1))
+    mtd: current,
+    previous_month: read(previous.getMonth(), previous.getFullYear()),
+    last_90_days: sumDlrApplicationMetrics(lastThreeMonths),
+    ytd: sumDlrApplicationMetrics(Array.from({length: monthIdx + 1}, (_, month) => read(month, Number(year))))
   };
 }
 
-function buildDlrApplicationTrendRows(record, monthIdx, year, currentApplications = null) {
-  const rows = [];
-  for (let idx = Math.max(0, monthIdx - 11); idx <= monthIdx; idx += 1) {
-    const entry = getRawRecordMonthEntryForPeriod(record, idx, year);
-    const metrics = getApplicationDecisionMetrics(entry);
-    const applications = idx === monthIdx && Number.isFinite(Number(currentApplications))
-      ? Math.max(Number(currentApplications), Math.max(0, Number(metrics.applications) || 0))
-      : Math.max(0, Number(metrics.applications) || 0);
-    rows.push({
-      monthIdx: idx,
-      monthLabel: `${FULL_MONTHS[idx]} ${year}`,
-      shortLabel: `${FULL_MONTHS[idx].slice(0, 3)}${idx === monthIdx ? " MTD" : ""}`,
-      applications
-    });
-  }
-  return rows;
+function buildDlrApplicationTrendRows(record, monthIdx, year, currentApplications = null, historyCache = new Map()) {
+  return Array.from({length: 12}, (_, index) => {
+    const date = new Date(year, monthIdx - 11 + index, 1);
+    const month = date.getMonth(), targetYear = date.getFullYear();
+    return {
+      monthIdx: month,
+      monthLabel: `${FULL_MONTHS[month]} ${targetYear}`,
+      shortLabel: `${FULL_MONTHS[month].slice(0, 3)} ${targetYear}${index === 11 ? " MTD" : ""}`,
+      applications: index === 11 ? normalizeOptionalNumber(currentApplications)
+        : getDlrApplicationHistoryMetrics(record, month, targetYear, historyCache).applications
+    };
+  });
 }
 
 function buildDlrForwardOccupancyTrendPoints(report) {
@@ -41306,13 +41329,14 @@ function buildDlrApplicationOutcomeChart(report, windowKey = reportingDlrApplica
     { label: "Pending", value: normalizeOptionalNumber(metricSet.pendingDecision), color: "#7c3aed" }
   ];
   const maxValue = Math.max(1, ...rows.map(row => row.value));
-  return `<div><p style="font-size:0.7rem;color:var(--muted)">${escapeHtml(report?.applicationValidation?.message || "Received applications and decisions are separately reported activity; applicant cohort is unverified.")}</p>
+  const cohortMessage = windowKey === "mtd" ? report?.applicationValidation?.message : null;
+  return `<div><p style="font-size:0.7rem;color:var(--muted)">${escapeHtml(cohortMessage || "Received applications and decisions are separately reported activity; applicant cohort is unverified.")}</p>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-      <div style="font-size:0.66rem;color:var(--muted)">Window: ${escapeHtml(windowKey.replace(/_/g, " "))}</div>
+      <div style="font-size:0.66rem;color:var(--muted)">Window: ${escapeHtml(windowKey === "last_90_days" ? "last 3 calendar months" : windowKey.replace(/_/g, " "))}</div>
       <select onchange="setReportingDlrApplicationWindow(this.value)" style="max-width:180px">
         <option value="mtd" ${windowKey === "mtd" ? "selected" : ""}>MTD</option>
         <option value="previous_month" ${windowKey === "previous_month" ? "selected" : ""}>Previous Month</option>
-        <option value="last_90_days" ${windowKey === "last_90_days" ? "selected" : ""}>Last 90 Days</option>
+        <option value="last_90_days" ${windowKey === "last_90_days" ? "selected" : ""}>Last 3 Calendar Months</option>
         <option value="ytd" ${windowKey === "ytd" ? "selected" : ""}>YTD</option>
       </select>
     </div>
@@ -41335,25 +41359,27 @@ function buildDlrApplicationTrendChart(report) {
   if (!rows.length) {
     return `<div style="font-size:0.68rem;color:var(--muted)">Save additional months of application data to unlock the month-over-month trend.</div>`;
   }
-  const current = rows[rows.length - 1] || { applications: 0 };
-  const previous = rows[rows.length - 2] || { applications: 0 };
-  const delta = (Number(current.applications) || 0) - (Number(previous.applications) || 0);
-  const pctDelta = Number(previous.applications) > 0 ? (delta / Number(previous.applications)) * 100 : null;
-  const direction = delta > 0 ? "Increasing" : delta < 0 ? "Decreasing" : "Flat";
-  const directionSymbol = delta > 0 ? "↑" : delta < 0 ? "↓" : "→";
+  const current = rows[rows.length - 1] || {};
+  const previous = rows[rows.length - 2] || {};
+  const currentValue = normalizeOptionalNumber(current.applications);
+  const previousValue = normalizeOptionalNumber(previous.applications);
+  const delta = currentValue !== null && previousValue !== null ? currentValue - previousValue : null;
+  const pctDelta = delta !== null && previousValue > 0 ? (delta / previousValue) * 100 : null;
+  const direction = delta === null ? "Change unavailable" : delta > 0 ? "Increasing" : delta < 0 ? "Decreasing" : "Flat";
+  const directionSymbol = delta === null ? "" : delta > 0 ? "↑" : delta < 0 ? "↓" : "→";
   const maxValue = Math.max(1, ...rows.map(row => Number(row.applications) || 0));
   return `<div>
     <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
       <div>
         <div style="font-size:0.78rem;font-weight:700;color:var(--text)">${escapeHtml(current.shortLabel)}: ${formatDlrMetricValue(current.applications)} applications</div>
-        <div style="font-size:0.66rem;color:var(--muted);margin-top:4px">${escapeHtml(rows.length > 1 ? `${previous.shortLabel}: ${formatDlrMetricValue(previous.applications)} · Change ${delta >= 0 ? "+" : ""}${delta}${pctDelta !== null ? ` / ${pctDelta >= 0 ? "+" : ""}${pctDelta.toFixed(1)}%` : ""}` : "First saved month in trend history.")}</div>
+        <div style="font-size:0.66rem;color:var(--muted);margin-top:4px">${escapeHtml(rows.length > 1 ? `${previous.shortLabel}: ${formatDlrMetricValue(previous.applications)} · ${delta === null ? "Change unavailable" : `Change ${delta >= 0 ? "+" : ""}${delta}`}${pctDelta !== null ? ` / ${pctDelta >= 0 ? "+" : ""}${pctDelta.toFixed(1)}%` : ""}` : "First saved month in trend history.")}</div>
       </div>
       <div style="font-size:0.74rem;font-weight:700;color:${delta > 0 ? "#15803d" : delta < 0 ? "#dc2626" : "var(--muted)"}">${directionSymbol} ${direction}</div>
     </div>
     <div style="display:grid;grid-template-columns:repeat(${rows.length},minmax(0,1fr));gap:8px;align-items:end;min-height:170px">
       ${rows.map(row => {
-        const value = Number(row.applications) || 0;
-        const height = Math.max(8, (value / maxValue) * 120);
+        const value = normalizeOptionalNumber(row.applications);
+        const height = value === null ? 0 : Math.max(8, (value / maxValue) * 120);
         return `<div style="display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:6px">
           <div style="font-size:0.68rem;font-weight:700;color:var(--text)">${formatDlrMetricValue(value)}</div>
           <div style="width:100%;max-width:58px;height:${height}px;background:linear-gradient(180deg,#0f4c81 0%,#1f8a78 100%);border-radius:10px 10px 4px 4px"></div>
@@ -43253,14 +43279,6 @@ function buildDashboardDlrInvestorOverview(propName = getDlrReportCommunityName(
     : effectiveDlrSummary.reportDateLabel;
   const reportPeriodLabel = reportDateLabel || effectiveDlrSummary.reportPeriodLabel || `${formatDlrMonthYear(reportMetricMonthIdx, year)} operating snapshot`;
   const reportingPeriodRangeLabel = buildDlrReportingPeriodRangeLabel(reportMetricMonthIdx, year, reportDateIso);
-  const applicationWindows = buildDlrApplicationWindows(record, reportMetricMonthIdx, year, {
-    applications: resolvedMtdTraffic.applications,
-    approvals: resolvedMtdTraffic.approvals,
-    denials: resolvedMtdTraffic.denials,
-    cancelled: resolvedMtdTraffic.cancelled,
-    pendingDecision: resolvedMtdTraffic.pendingDecision
-  });
-  const applicationTrendRows = buildDlrApplicationTrendRows(record, reportMetricMonthIdx, year, resolvedMtdTraffic.applications);
   const baseReport = {
     communityName,
     communityId: String(record.communityId || workbookOverlay?.communityId || "").trim(),
@@ -43317,8 +43335,8 @@ function buildDashboardDlrInvestorOverview(propName = getDlrReportCommunityName(
     },
     dailyBoxScoreSourceFile: dailyBoxScore.sourceFileName || "",
     dailyBoxScoreImportedAt: dailyBoxScore.importedAt || "",
-    applicationWindows,
-    applicationTrendRows,
+    applicationWindows: {},
+    applicationTrendRows: [],
     notes,
     editableNotes: resolvedNoteState.editorValues,
     marketing,
@@ -43387,7 +43405,11 @@ function buildDashboardDlrInvestorOverview(propName = getDlrReportCommunityName(
     report.trafficMetrics.applicationApprovalPct = null;
     report.trafficMetrics.appToLeasePct = null;
   }
-  report.applicationWindows.mtd = { ...report.trafficMetrics };
+  // Rebuild after canonical resolution so every window and the trend consume
+  // the same authoritative current-period values as the report cards/exports.
+  const applicationHistory = new Map();
+  report.applicationWindows = buildDlrApplicationWindows(record, reportMetricMonthIdx, year, report.trafficMetrics, applicationHistory);
+  report.applicationTrendRows = buildDlrApplicationTrendRows(record, reportMetricMonthIdx, year, report.trafficMetrics.applications, applicationHistory);
   report.forwardLook = buildVerifiedDlrProjection(record, reportMetricMonthIdx, year, report.occupiedUnits, report.occupancyBaseUnits, corporateUnits);
   report.trendingOccupancyPct = report.forwardLook.length === 3 ? report.forwardLook[2].projectedOccupancy : null;
   const validatedNotes = buildDlrInvestorNotes({ ...report, monthLabel: report.reportMonthLabel, leadSources: mtdTraffic, avgInPlaceRent: report.pricing.avgInPlaceRent, avgBudgetRent: report.pricing.avgBudgetRent, mtdTraffic: report.trafficMetrics, prevMonthTraffic,

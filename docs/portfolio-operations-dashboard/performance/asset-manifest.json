@@ -1372,8 +1372,8 @@
     ]
   },
   "workspace-core.js": {
-    "sha256": "7d831767f0458734",
-    "bytes": 3215506,
+    "sha256": "2ffea04cf5d47eb2",
+    "bytes": 3217780,
     "references": [
       [
         "index.html",
